@@ -22,7 +22,7 @@ def get_args():
     parser.add_argument(
         '--dataset_path', default='./datahub/movielens1M/cold_start/emb_warm_split_preprocess_ml-1M.pkl')  # 预处理好的数据文件路径
     # 使用哪种 warm-up 方法（base/fums）
-    parser.add_argument('--warmup_model', default='base')
+    parser.add_argument('--warmup_model', default='fums')
     parser.add_argument('--bsz', type=int, default=2048)  # Batch size
     parser.add_argument('--shuffle', type=int, default=1)  # 是否打乱数据（1=True）
     parser.add_argument('--model_name', default='deepfm',
@@ -221,8 +221,15 @@ def fums(model,
                 warm_model.zero_grad()
                 loss.backward()
                 optimizer.step()
+                if logger and (i + 1) % 10 == 0:
+                    print("    iters {}/{} total loss: {:.4f}, ctr loss: {:.4f}, recon loss: {:.4f}, reg loss: {:.4f}".format(
+                        i + 1, len(dataloader), loss.item(), main_loss.item(), recon_loss.item(), reg_loss.item()), end='\r')
 
+            print("Epoch {}/{} loss: {:.4f}            ".format(
+                e + 1, epoch, loss.item()), end='\r')
+        return
     # 用sideinfo得到warm up后的id emb，进行替换，但还没预测
+
     def warm(is_cold=False):
         train_a = dataloaders['train_warm_a']
         for (features, label) in train_a:  # features：11*1008，每一个元素都是tensor，label：(1008, )的
@@ -237,6 +244,7 @@ def fums(model,
     train_fums(train_base, epoch=1, logger=True)
     warm(is_cold=True)
     # test by steps
+    print("*"*20, "fums", "*"*20)
     dataset_list = ['train_warm_a', 'train_warm_b', 'train_warm_c', 'test']
     auc_list = []
     f1_list = []

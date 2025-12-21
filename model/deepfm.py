@@ -16,13 +16,17 @@ class DeepFactorizationMachineModel(nn.Module):
 
     def __init__(self, description, embed_dim=16, mlp_dims=(128, 64), dropout=0.2, item_id_name="item_id"):
         super().__init__()
+        # 记录11个feature的名字
+        self.features = [name for name, _,
+                         type in description if type != 'label']
         self.description = {name: (size, ftype)
                             for name, size, ftype in description}
         self.item_id_name = item_id_name
+        self.build(embed_dim, mlp_dims, dropout)
 
+    def build(self, embed_dim, mlp_dims, dropout):
         # Embeddings for sparse & sequence features; parameters for continuous features
-        self.sparse_emb = nn.ModuleDict()
-        self.seq_emb = nn.ModuleDict()
+        self.emb_layer = torch.nn.ModuleDict()
         self.ctn_emb = nn.ParameterDict()
 
         # Linear terms for sparse & continuous features
@@ -33,15 +37,16 @@ class DeepFactorizationMachineModel(nn.Module):
         self.embed_output_dim = 0
         for name, (size, ftype) in self.description.items():
             if ftype == "spr":
-                self.sparse_emb[name] = nn.Embedding(size, embed_dim)
+                self.emb_layer[name] = nn.Embedding(size, embed_dim)
                 self.sparse_linear[name] = nn.Embedding(size, 1)
                 self.embed_output_dim += embed_dim
             elif ftype == "ctn":
-                self.ctn_emb[name] = nn.Parameter(torch.zeros(1, embed_dim))
+                self.ctn_emb[name] = nn.Parameter(
+                    torch.zeros([1, embed_dim], requires_grad=True))
                 self.ctn_linear[name] = nn.Linear(1, 1, bias=False)
                 self.embed_output_dim += embed_dim
             elif ftype == "seq":
-                self.seq_emb[name] = nn.Embedding(size, embed_dim)
+                self.emb_layer[name] = nn.Embedding(size, embed_dim)
                 self.embed_output_dim += embed_dim
             elif ftype == "label":
                 # Label is the target; skip building layers
@@ -68,16 +73,18 @@ class DeepFactorizationMachineModel(nn.Module):
         for _, param in self.named_parameters():
             param.requires_grad_(True)
 
-    def forward(self, x_dict):
-        """
-        x_dict: mapping feature_name -> tensor
-        - spr: LongTensor of shape (B, 1) or (B,)
-        - ctn: FloatTensor of shape (B, 1)
-        - seq: LongTensor of shape (B, L)
-        Returns: sigmoid logits of shape (B,)
-        """
-        linear_terms = []
+    def forward(self, x_dict):  # 长为11的dict，对应11个特征，每个位置存着2048个特征值
+        item_id_emb = self.emb_layer[self.item_id_name](
+            x_dict[self.item_id_name])  # (?, 1, 16)item_id的embedding
+
+        return self.forward_with_item_id_emb(item_id_emb, x_dict)
+
+    def forward_with_item_id_emb(self, item_id_emb, x_dict):
+        if item_id_emb.dim() == 2:  # item_id_emb是(2048, 16)时，变为(2048, 1, 16)
+            item_id_emb = item_id_emb.unsqueeze(1)
+
         fm_fields = []
+        linear_terms = []
 
         for name, (size, ftype) in self.description.items():
             if ftype == "label":
@@ -85,33 +92,33 @@ class DeepFactorizationMachineModel(nn.Module):
 
             x = x_dict[name]
 
-            if ftype == "spr":
-                # Linear term for first-order weight
+            if name == self.item_id_name:
+                emb = item_id_emb  # 使用传入的item_id_emb
+            elif ftype == "spr":
+                emb = self.emb_layer[name](x)  # (B, 1, embed_dim)
                 linear_terms.append(self.sparse_linear[name](x).sum(dim=1))
-                # Embedding for FM/MLP
-                fm_fields.append(self.sparse_emb[name](x).unsqueeze(1))
             elif ftype == "ctn":
-                # Continuous value scaled by learnable embedding vector
                 # (B, 1, embed_dim)
                 emb = (x * self.ctn_emb[name]).unsqueeze(1)
-                fm_fields.append(emb)
                 linear_terms.append(self.ctn_linear[name](x))
             elif ftype == "seq":
-                # Sum/mean pooling over sequence tokens
-                seq_emb = self.seq_emb[name](
-                    x)               # (B, L, embed_dim)
-                # (B, 1, embed_dim)
-                pooled = seq_emb.sum(dim=1, keepdim=True)
-                fm_fields.append(pooled)
+                """
+                TO DO
+                池化,需要变成混合序列
+                """
+                seq_emb = self.emb_layer[name](x)  # (B, L, embed_dim)
+                emb = seq_emb.sum(dim=1, keepdim=True)  # (B, 1, embed_dim)
             else:
                 raise ValueError(f"Unknown feature type: {ftype}")
 
+            fm_fields.append(emb)
+
         # Concatenate all fields for FM & deep part
-        # (B, num_fields, embed_dim)
-        fm_input = torch.cat(fm_fields, dim=1)
-        fm_output = self.fm(fm_input)                        # (B, 1)
-        deep_output = self.mlp(fm_input.view(fm_input.size(0), -1))  # (B, 1)
-        linear_part = torch.stack(linear_terms, dim=1).sum(dim=1)    # (B, 1)
+        fm_input = torch.cat(fm_fields, dim=1)  # (B, num_fields, embed_dim)
+        fm_output = self.fm(fm_input)  # (B, 1)
+        deep_output = self.mlp(
+            fm_input.view(fm_input.size(0), -1))  # (B, 1)
+        linear_part = torch.stack(linear_terms, dim=1).sum(dim=1)  # (B, 1)
 
         logits = linear_part + fm_output + deep_output
         return torch.sigmoid(logits.squeeze(1))
